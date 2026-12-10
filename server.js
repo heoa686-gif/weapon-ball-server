@@ -197,10 +197,12 @@ function send(res, code, obj) {
 }
 const fail = (res, code, msg) => send(res, code, { error: msg });
 
+// Giới hạn nhận dữ liệu tăng lên để chứa khối đồng bộ theo tài khoản
+const BODY_MAX = 400000;
 function readBody(req) {
   return new Promise((ok, bad) => {
     let d = '';
-    req.on('data', c => { d += c; if (d.length > 100000) { req.destroy(); bad(new Error('Dữ liệu quá lớn')); } });
+    req.on('data', c => { d += c; if (d.length > BODY_MAX) { req.destroy(); bad(new Error('Dữ liệu quá lớn')); } });
     req.on('end', () => { try { ok(d ? JSON.parse(d) : {}); } catch (e) { bad(new Error('Dữ liệu không hợp lệ')); } });
   });
 }
@@ -233,7 +235,6 @@ const SESSION_DAYS = 30;
 const MAX_FAILS = 5;
 const LOCK_MINUTES = 1;
 
-// Phiên đăng nhập có hạn sử dụng; phiên cũ (không có hạn) bị xóa, người chơi đăng nhập lại
 // Đấu đội hình: quản lý lượt đấu theo ngày
 function fightOf(u) {
   const k = vnDay();
@@ -241,6 +242,7 @@ function fightOf(u) {
   return u.fight;
 }
 
+// Phiên đăng nhập có hạn sử dụng; phiên cũ (không có hạn) bị xóa, người chơi đăng nhập lại
 function auth(req) {
   const h = req.headers.authorization || '';
   const t = h.startsWith('Bearer ') ? h.slice(7) : '';
@@ -357,6 +359,27 @@ function rollPulls(u, n, banner) {
   return results;
 }
 
+// ===== Nạp tiền: nhận thông báo chuyển khoản (SePay hoặc dịch vụ tương tự) =====
+const PAY_KEY = process.env.PAY_WEBHOOK_KEY || '';               // khóa bí mật, đặt trên Render
+const GOLD_PER_1000 = Number(process.env.GOLD_PER_1000) || 100;  // 1.000đ = 100 vàng
+
+// Tìm tài khoản có tên xuất hiện đúng nguyên từ trong nội dung chuyển khoản.
+// Nếu có nhiều tên khớp, lấy tên dài nhất để tránh nhầm "heo" với "heoheo".
+function matchAccount(content) {
+  const text = String(content || '').toLowerCase();
+  let best = null;
+  for (const u of Object.values(db.users)) {
+    const n = u.name.toLowerCase();
+    const esc = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp('(^|[^\\p{L}\\p{N}_])' + esc + '($|[^\\p{L}\\p{N}_])', 'u');
+    if (re.test(text) && (!best || n.length > best.name.length)) best = u;
+  }
+  return best;
+}
+
+// ===== Đồng bộ dữ liệu theo tài khoản (Thánh Khí, túi đồ, tiến độ) =====
+const STORE_MAX = 350000; // ký tự tối đa cho một tài khoản
+
 const routes = {
   '/api/box': async (req, res, b) => {
     const a = auth(req);
@@ -388,7 +411,7 @@ const routes = {
     if ((a.u.boxes || 0) < n) return fail(res, 400, 'Không đủ cục random (đang có ' + (a.u.boxes || 0) + ')');
     a.u.boxes -= n;
     const bn = Number(b.banner);
-      const results = rollPulls(a.u, n, [1, 2, 3].includes(bn) ? bn : 1);
+    const results = rollPulls(a.u, n, [1, 2, 3].includes(bn) ? bn : 1);
     save();
     send(res, 200, { ...view(a.u), results });
   },
@@ -623,25 +646,76 @@ const routes = {
     save();
     send(res, 200, view(a.u));
   },
+
+  // Thánh Khí, túi đồ và tiến độ theo tài khoản: lưu một khối dữ liệu riêng cho mỗi tài khoản
+  '/api/store/get': async (req, res) => {
+    const a = auth(req);
+    if (!a) return fail(res, 401, 'Phiên đăng nhập đã hết hạn');
+    send(res, 200, { data: a.u.store || null, at: a.u.storeAt || 0 });
+  },
+
+  '/api/store/put': async (req, res, b) => {
+    const a = auth(req);
+    if (!a) return fail(res, 401, 'Phiên đăng nhập đã hết hạn');
+    const data = b.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return fail(res, 400, 'Dữ liệu không hợp lệ');
+    if (JSON.stringify(data).length > STORE_MAX) return fail(res, 413, 'Dữ liệu quá lớn');
+    a.u.store = data;
+    a.u.storeAt = Date.now();
+    save();
+    send(res, 200, { ok: true, at: a.u.storeAt });
+  },
+
+  // Webhook nhận thông báo chuyển khoản: cộng vàng cho tài khoản có tên trong nội dung
+  '/api/webhook/payment': async (req, res, b) => {
+    const key = String(req.headers.authorization || '').replace(/^(Apikey|Bearer)\s+/i, '').trim();
+    if (!PAY_KEY || key !== PAY_KEY) return fail(res, 401, 'Sai khóa');
+
+    const txId = String(b.id || '');
+    const amount = Math.floor(Number(b.transferAmount) || 0);
+    const isIn = String(b.transferType || 'in') === 'in';
+    if (!txId || !isIn || amount <= 0) return send(res, 200, { ok: false, msg: 'Bỏ qua' });
+
+    db.payments = db.payments || {};
+    if (db.payments[txId]) return send(res, 200, { ok: true, dup: true }); // chống cộng trùng khi cổng gửi lại
+
+    const u = matchAccount(b.content);
+    if (!u) {
+      // Ghi lại để bạn kiểm tra và cộng tay nếu cần
+      db.payments[txId] = { user: null, amount, content: String(b.content || '').slice(0, 200), at: Date.now() };
+      save();
+      return send(res, 200, { ok: false, msg: 'Không khớp tài khoản' });
+    }
+
+    const gold = Math.floor(amount / 1000) * GOLD_PER_1000;
+    u.gold = (u.gold || 0) + gold;
+    db.payments[txId] = { user: u.name, amount, gold, at: Date.now() };
+    save();
+    send(res, 200, { ok: true, user: u.name, gold });
+  },
 };
 
 async function startServer() {
-await loadDb();
-migrateRules();
-weeklyCheck();
-payNowOnce();
-setInterval(weeklyCheck, 60000);
-http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') return send(res, 204, {});
+  await loadDb();
+  migrateRules();
   weeklyCheck();
-  const handler = routes[req.url.split('?')[0]];
-  if (req.method !== 'POST' || !handler) return fail(res, 404, 'Không tìm thấy');
-  try {
-    const body = await readBody(req);
-    await handler(req, res, body);
-  } catch (e) {
-    fail(res, 400, e.message || 'Lỗi máy chủ');
-  }
-}).listen(PORT, () => console.log('Weapon Ball Arena server chạy tại cổng ' + PORT));
+  payNowOnce();
+  setInterval(weeklyCheck, 60000);
+  http.createServer(async (req, res) => {
+    if (req.method === 'OPTIONS') return send(res, 204, {});
+    if (req.method === 'GET' && req.url.split('?')[0] === '/') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('ok');
+    }
+    weeklyCheck();
+    const handler = routes[req.url.split('?')[0]];
+    if (req.method !== 'POST' || !handler) return fail(res, 404, 'Không tìm thấy');
+    try {
+      const body = await readBody(req);
+      await handler(req, res, body);
+    } catch (e) {
+      fail(res, 400, e.message || 'Lỗi máy chủ');
+    }
+  }).listen(PORT, () => console.log('Weapon Ball Arena server chạy tại cổng ' + PORT));
 }
-startServer().catch(e => { console.error(e.message); process.exit(1); });
+startServer().catch(e => { console.error
